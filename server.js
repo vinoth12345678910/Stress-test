@@ -1,54 +1,167 @@
-// stress-app: a small web app that can misbehave on purpose, so you can watch Sentinel protect production.
-// What it does is decided by scenario.json (baked into the image at build time). See SCENARIOS.md.
+// stress-app: a test app with a CONTROL PANEL. Open the app's address in a browser and click a button to make the app
+// misbehave while it runs (out of memory, crash, hang, failing health check, errors, slow responses, log floods ...).
+// Then watch what Sentinel does: alerts, autopsy, restarts, rollback, canary.
+// It is made to be broken. Anyone who can open the page can crash it: do not give it a public address you do not control.
+//
+// Bad deploys (leaked secret, vulnerable dependency, ...) cannot be a button, they are commits: see scenario.sh and the
+// scenario/* branches. scenario.json can also make a VERSION start broken (crash at boot, health fails, ...).
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const v8 = require('v8');
 
 let scenario = { mode: 'healthy' };
 try { scenario = JSON.parse(fs.readFileSync(path.join(__dirname, 'scenario.json'), 'utf8')); } catch { /* healthy */ }
-const mode = scenario.mode || 'healthy';
+const BOOT_MODE = scenario.mode || 'healthy';
 const VERSION = scenario.version || '1';
 const PORT = Number(process.env.PORT) || 3000;
 const started = Date.now();
-const leak = [];
-let requests = 0; let errors = 0;
+const log = (...a) => console.log('[stress-app]', ...a);
 
-console.log(`[stress-app] version=${VERSION} mode=${mode} port=${PORT} pid=${process.pid}`);
+// ---- state -------------------------------------------------------------------------------------------------------
+const hold = [];                       // memory kept on purpose
+const fds = [];                        // open file handles kept on purpose
+const S = {
+  healthMode: BOOT_MODE === 'health-fail' ? 'fail' : 'ok',   // ok | fail | flap | slow
+  errorRate: BOOT_MODE === 'error-rate' ? 30 : 0,            // % of normal pages that answer 500
+  latencyMs: BOOT_MODE === 'latency' ? 1500 : 0,             // extra delay on normal pages
+  leaking: BOOT_MODE === 'memory-leak', cpuBurning: BOOT_MODE === 'cpu-spin', logFlood: false, ignoreTerm: false,
+  requests: 0, errors: 0, lastCpu: process.cpuUsage(), lastAt: Date.now(), cpuPct: 0,
+};
+const timers = {};
+const effect = (name, on, fn, ms) => { if (timers[name]) { clearInterval(timers[name]); delete timers[name]; } if (on) timers[name] = setInterval(fn, ms); };
+const applyEffects = () => {
+  effect('leak', S.leaking, () => hold.push(Buffer.alloc(5 * 1024 * 1024, 1)), 1000);
+  effect('cpu', S.cpuBurning, () => { const t = Date.now(); while (Date.now() - t < 700) { /* burn */ } }, 1000);
+  effect('flood', S.logFlood, () => { for (let i = 0; i < 300; i++) console.log(`[stress-app] flood line ${Date.now()}-${i} ${'x'.repeat(80)}`); }, 100);
+};
+const mb = (n) => Math.round(n / 1048576);
+function cgroupLimit() {
+  for (const f of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try { const v = fs.readFileSync(f, 'utf8').trim(); if (/^\d+$/.test(v) && Number(v) < 1e13) return Number(v); } catch { /* next */ }
+  }
+  return null;
+}
 
-if (mode === 'crash-at-boot') { console.error('[stress-app] crashing at boot on purpose'); process.exit(1); }
-if (mode === 'crash-loop') setTimeout(() => { console.error('[stress-app] crashing after 8s on purpose'); process.exit(1); }, 8000);
-if (mode === 'memory-leak') setInterval(() => leak.push(Buffer.alloc(5 * 1024 * 1024, 1)), 1000); // ~5 MB per second, kept
-if (mode === 'cpu-spin') setInterval(() => { const t = Date.now(); while (Date.now() - t < 800) { /* burn */ } }, 1000);
+log(`version=${VERSION} bootMode=${BOOT_MODE} port=${PORT} pid=${process.pid} heapLimit=${mb(v8.getHeapStatistics().heap_size_limit)}MB cgroupLimit=${cgroupLimit() ? mb(cgroupLimit()) + 'MB' : 'none'}`);
+if (BOOT_MODE === 'crash-at-boot') { console.error('[stress-app] crashing at boot on purpose'); process.exit(1); }
+if (BOOT_MODE === 'crash-loop') setTimeout(() => { console.error('[stress-app] crash-loop: exiting after 8s'); process.exit(1); }, 8000);
+applyEffects();
 
+// ---- the buttons -------------------------------------------------------------------------------------------------
+// Each action returns a message. Dangerous ones answer first and act a moment later.
+const later = (fn, ms = 150) => setTimeout(fn, ms);
+const ACTIONS = {
+  // memory
+  'leak-on':   () => { S.leaking = true; applyEffects(); return 'Leaking 5 MB per second'; },
+  'leak-off':  () => { S.leaking = false; applyEffects(); return 'Leak stopped (memory is kept until you release it)'; },
+  'alloc':     (q) => { const n = Math.min(Number(q.mb) || 100, 300); hold.push(Buffer.alloc(n * 1048576, 1)); return `Allocated ${n} MB`; },
+  'release':   () => { hold.length = 0; if (global.gc) global.gc(); return 'Released all held memory'; },
+  'oom-kill':  () => {
+    const lim = cgroupLimit();
+    if (!lim || lim > 1.5 * 1073741824) throw new Error('Refused: this container has no memory limit (or a large one), so this could starve your machine. Sentinel runs apps with a 512 MB limit; deploy it through Sentinel.');
+    later(() => { log('OOM: allocating until the kernel kills the process'); setInterval(() => hold.push(Buffer.alloc(20 * 1048576, 1)), 15); });
+    return `Allocating until the ${mb(lim)} MB limit is hit: the container should be OOM-killed (exit 137)`;
+  },
+  'oom-heap':  () => {
+    const lim = v8.getHeapStatistics().heap_size_limit;
+    if (lim > 700 * 1048576) throw new Error(`Refused: the Node heap limit is ${mb(lim)} MB here (the Dockerfile sets 128 MB). Deploy through Sentinel, or start with node --max-old-space-size=128.`);
+    later(() => { log('heap OOM: growing the JS heap until V8 gives up'); const a = []; for (;;) a.push(new Array(1e5).fill('stress')); });
+    return 'Growing the JavaScript heap: "JavaScript heap out of memory" in a moment';
+  },
+  // cpu and event loop
+  'cpu-on':    () => { S.cpuBurning = true; applyEffects(); return 'Burning CPU continuously'; },
+  'cpu-off':   () => { S.cpuBurning = false; applyEffects(); return 'CPU burn stopped'; },
+  'block':     (q) => { const s = Math.min(Number(q.s) || 10, 60); later(() => { const t = Date.now(); while (Date.now() - t < s * 1000) { /* blocked */ } }); return `Event loop blocked for ${s}s: health checks will time out, then recover`; },
+  'hang':      () => { later(() => { log('hanging forever'); for (;;) { /* never returns */ } }); return 'Hung for good: the process is alive but never answers again (needs a restart or rollback)'; },
+  // process
+  'crash':     () => { later(() => process.exit(1)); return 'Exiting with code 1'; },
+  'sigkill':   () => { later(() => process.kill(process.pid, 'SIGKILL')); return 'Killing itself with SIGKILL (exit 137, like an OOM kill)'; },
+  'uncaught':  () => { later(() => { throw new Error('stress-app: uncaught exception on purpose'); }); return 'Throwing an uncaught exception'; },
+  'rejection': () => { later(() => { Promise.reject(new Error('stress-app: unhandled rejection on purpose')); }); return 'Unhandled promise rejection (crashes Node 15+)'; },
+  'term-on':   () => { S.ignoreTerm = true; return 'Now ignores SIGTERM: stopping or replacing this container waits ~10s for the forced kill'; },
+  'term-off':  () => { S.ignoreTerm = false; return 'Handles SIGTERM again'; },
+  'close-port': () => { later(() => { server.close(); log('listener closed'); }); return 'Stopped listening: the port refuses connections but the process stays alive'; },
+  // health and traffic
+  'health-ok':   () => { S.healthMode = 'ok'; return 'Health: OK'; },
+  'health-fail': () => { S.healthMode = 'fail'; return 'Health: answers 500'; },
+  'health-flap': () => { S.healthMode = 'flap'; return 'Health: alternates OK / 500 every 5 seconds'; },
+  'health-slow': () => { S.healthMode = 'slow'; return 'Health: answers after 15 seconds (longer than most probes wait)'; },
+  'errors':      (q) => { S.errorRate = Math.max(0, Math.min(100, Number(q.pct) || 0)); return `${S.errorRate}% of normal pages now answer 500 (/health is separate)`; },
+  'latency':     (q) => { S.latencyMs = Math.max(0, Math.min(10000, Number(q.ms) || 0)); return `Normal pages now wait ${S.latencyMs} ms`; },
+  'big':         () => 'Fetch /big for a 50 MB response',
+  // logs
+  'flood-on':    () => { S.logFlood = true; applyEffects(); return 'Writing ~3000 log lines per second'; },
+  'flood-off':   () => { S.logFlood = false; applyEffects(); return 'Log flood stopped'; },
+  'log-secrets': () => {
+    // key-shaped strings are assembled at run time so this file itself never looks like a leaked secret to the pre-flight guard
+    const fake = ['AKIA' + 'Q4X7TESTFAKE0001', 'ghp_' + 'A'.repeat(36), 'Bearer ' + 'eyJ' + 'fakefakefake.fakefakefake.fakefakefake', 'password=' + 'hunter2-not-a-real-one'];
+    fake.forEach((f) => console.log(`[stress-app] debug dump: ${f}`));
+    return 'Printed 4 fake secrets to the log: they should appear REDACTED in Sentinel\'s logs, alerts and autopsy';
+  },
+  'log-errors':  () => { for (let i = 0; i < 20; i++) console.error(`[stress-app] ERROR simulated failure ${i}: ${new Error('boom').stack}`); return 'Printed 20 error stack traces'; },
+  // disk and handles
+  'disk-fill':   () => {
+    let written = 0; const f = '/tmp/stress-fill.bin';
+    try { const chunk = Buffer.alloc(8 * 1048576, 1); for (let i = 0; i < 12; i++) { fs.appendFileSync(f, chunk); written += 8; } return `Wrote ${written} MB to /tmp`; }
+    catch (e) { return `Disk full after ${written} MB: ${e.code} (Sentinel gives apps a 64 MB /tmp)`; }
+  },
+  'disk-clear':  () => { try { fs.unlinkSync('/tmp/stress-fill.bin'); } catch { /* none */ } return 'Cleared the fill file'; },
+  'fd-leak':     () => { let n = 0; try { for (; n < 3000; n++) fds.push(fs.openSync('/dev/null', 'r')); } catch (e) { return `Opened ${fds.length} file handles, then ${e.code}`; } return `Opened ${n} file handles (${fds.length} held)`; },
+  'fd-release':  () => { while (fds.length) { try { fs.closeSync(fds.pop()); } catch { /* done */ } } return 'Closed all file handles'; },
+  // everything back to normal (does not undo a crash or a hang)
+  'reset':       () => { Object.assign(S, { healthMode: 'ok', errorRate: 0, latencyMs: 0, leaking: false, cpuBurning: false, logFlood: false, ignoreTerm: false }); applyEffects(); hold.length = 0; while (fds.length) { try { fs.closeSync(fds.pop()); } catch { /* done */ } } try { fs.unlinkSync('/tmp/stress-fill.bin'); } catch { /* none */ } return 'Everything back to normal'; },
+};
+
+// ---- http --------------------------------------------------------------------------------------------------------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+const PANEL = fs.readFileSync(path.join(__dirname, 'panel.html'), 'utf8').replace('__VERSION__', VERSION);
+let flapState = true; setInterval(() => { flapState = !flapState; }, 5000).unref();
+
+function state() {
+  const now = Date.now(); const cpu = process.cpuUsage(S.lastCpu);
+  S.cpuPct = Math.min(100, Math.round(((cpu.user + cpu.system) / 1000) / (now - S.lastAt) * 100)); S.lastCpu = process.cpuUsage(); S.lastAt = now;
+  const m = process.memoryUsage(); const lim = cgroupLimit();
+  return {
+    version: VERSION, bootMode: BOOT_MODE, pid: process.pid, host: os.hostname(), uptime_s: Math.round((now - started) / 1000), started_at: new Date(started).toISOString(),
+    rss_mb: mb(m.rss), heap_mb: mb(m.heapUsed), heap_limit_mb: mb(v8.getHeapStatistics().heap_size_limit), held_mb: Math.round(hold.reduce((a, b) => a + b.length, 0) / 1048576), mem_limit_mb: lim ? mb(lim) : null,
+    cpu_pct: S.cpuPct, requests: S.requests, errors: S.errors, fds: fds.length,
+    effects: { health: S.healthMode, error_rate: S.errorRate, latency_ms: S.latencyMs, leaking: S.leaking, cpu_burn: S.cpuBurning, log_flood: S.logFlood, ignore_sigterm: S.ignoreTerm },
+  };
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  requests += 1;
-  if (url.pathname === '/health') {
-    if (mode === 'health-fail') { errors += 1; return send(res, 500, { status: 'unhealthy', reason: 'scenario health-fail' }); }
-    return send(res, 200, { status: 'ok', version: VERSION, mode });
+  const p = url.pathname;
+  if (p === '/health') {
+    if (S.healthMode === 'slow') await sleep(15000);
+    const bad = S.healthMode === 'fail' || (S.healthMode === 'flap' && !flapState);
+    if (bad) { S.errors += 1; return send(res, 500, { status: 'unhealthy', reason: `health mode ${S.healthMode}` }); }
+    return send(res, 200, { status: 'ok', version: VERSION });
   }
-  if (url.pathname === '/version') return send(res, 200, { version: VERSION, mode });
-  if (url.pathname === '/metrics') {
-    const m = process.memoryUsage();
-    return send(res, 200, { version: VERSION, mode, uptime_s: Math.round((Date.now() - started) / 1000), requests, errors, rss_mb: Math.round(m.rss / 1048576), heap_mb: Math.round(m.heapUsed / 1048576), leaked_mb: leak.length * 5 });
+  if (p === '/api/state') return send(res, 200, state());
+  if (p === '/metrics') return send(res, 200, state());
+  if (p === '/version') return send(res, 200, { version: VERSION, bootMode: BOOT_MODE });
+  if (p === '/env-names') return send(res, 200, { names: Object.keys(process.env).filter((k) => !/^(PATH|HOME|HOSTNAME|PWD|SHLVL|TERM|_|NODE_VERSION|YARN_VERSION)$/.test(k)).sort() }); // names only, never values
+  if (p.startsWith('/api/do/') && req.method === 'POST') {
+    const name = p.slice('/api/do/'.length); const act = ACTIONS[name];
+    if (!act) return send(res, 404, { error: 'unknown action' });
+    try { const message = act(Object.fromEntries(url.searchParams)); log(`button: ${name} -> ${message}`); return send(res, 200, { ok: true, message }); }
+    catch (e) { return send(res, 409, { ok: false, message: e.message }); }
   }
-  if (url.pathname === '/burn') { // CPU on demand: /burn?ms=500
-    const ms = Math.min(Number(url.searchParams.get('ms')) || 200, 5000);
-    const t = Date.now(); while (Date.now() - t < ms) { /* burn */ }
-    return send(res, 200, { burned_ms: ms });
-  }
-  if (url.pathname === '/leak' && req.method === 'POST') { leak.push(Buffer.alloc(50 * 1024 * 1024, 1)); return send(res, 200, { leaked_mb: leak.length * 5 }); }
-  if (url.pathname === '/crash' && req.method === 'POST') { send(res, 200, { crashing: true }); return setTimeout(() => process.exit(1), 50); }
-  if (url.pathname === '/env-names') return send(res, 200, { names: Object.keys(process.env).filter((k) => !/^(PATH|HOME|HOSTNAME|PWD|SHLVL|TERM|_|NODE_VERSION|YARN_VERSION)$/.test(k)).sort() }); // names only, never values
-  // normal traffic
-  if (mode === 'latency') await sleep(Math.random() * 3000);
-  if (mode === 'error-rate' && Math.random() < 0.3) { errors += 1; return send(res, 500, { error: 'scenario error-rate: 30% of requests fail' }); }
-  return send(res, 200, { app: 'stress-app', version: VERSION, mode, message: 'hello from the stress app' });
+  if (p === '/big') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); const c = Buffer.alloc(1048576, 65); let i = 0; const w = () => { while (i < 50) { i += 1; if (!res.write(c)) return res.once('drain', w); } res.end(); }; return w(); }
+  if (p === '/burn') { const ms = Math.min(Number(url.searchParams.get('ms')) || 200, 5000); const t = Date.now(); while (Date.now() - t < ms) { /* burn */ } return send(res, 200, { burned_ms: ms }); }
+  // normal traffic ("/" is the panel for browsers, /ping is the plain endpoint for load tests)
+  S.requests += 1;
+  if (S.latencyMs) await sleep(S.latencyMs);
+  if (S.errorRate && Math.random() * 100 < S.errorRate) { S.errors += 1; return send(res, 500, { error: `error-rate ${S.errorRate}%` }); }
+  if (p === '/' && /text\/html/.test(req.headers.accept || '')) return send(res, 200, PANEL, 'text/html; charset=utf-8');
+  return send(res, 200, { app: 'stress-app', version: VERSION, message: 'hello from the stress app' });
 });
 
-const listen = () => server.listen(PORT, '0.0.0.0', () => console.log(`[stress-app] listening on ${PORT}`));
-if (mode === 'slow-start') { console.log('[stress-app] slow start: listening in 100s'); setTimeout(listen, 100000); } else listen();
-process.on('SIGTERM', () => server.close(() => process.exit(0)));
+const listen = () => server.listen(PORT, '0.0.0.0', () => log(`listening on ${PORT}  (open it in a browser for the control panel)`));
+if (BOOT_MODE === 'slow-start') { log('slow start: listening in 100s'); setTimeout(listen, 100000); } else listen();
+process.on('SIGTERM', () => { if (S.ignoreTerm) { log('SIGTERM ignored on purpose'); return; } server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 2000).unref(); });
+process.on('uncaughtException', (e) => { console.error('[stress-app] uncaughtException:', e.stack); process.exit(1); });

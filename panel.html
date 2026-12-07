@@ -1,0 +1,70 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sentinel stress panel</title>
+<style>
+:root{--ink:#111;--sig:#FF4F00;--ok:#0a7d33;--bad:#b00020;--mute:#666}
+*{box-sizing:border-box}body{font:14px/1.45 system-ui,sans-serif;margin:0;color:var(--ink);background:#fafaf7}
+header{position:sticky;top:0;background:#111;color:#fff;padding:10px 16px;z-index:5}
+header b{font-size:16px}#bar{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px;font:12px ui-monospace,monospace}
+#bar span em{color:#ffb38f;font-style:normal}.chips{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px}
+.chip{background:var(--sig);color:#fff;border-radius:99px;padding:1px 9px;font-size:12px}
+main{max-width:1100px;margin:0 auto;padding:16px}.warn{background:#fff3cd;border:2px solid #111;border-radius:10px;padding:8px 12px;margin-bottom:14px}
+h2{margin:22px 0 8px;font-size:16px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px}
+.card{border:2px solid var(--ink);border-radius:12px;padding:10px;background:#fff}.card h3{margin:0 0 2px;font-size:14px}.card p{margin:2px 0 8px;color:var(--mute);font-size:12.5px}
+.card .watch{color:#333;font-size:12.5px;border-top:1px dashed #ccc;margin-top:8px;padding-top:6px}.card .watch b{color:var(--sig)}
+button{font:inherit;border:2px solid var(--ink);border-radius:8px;padding:6px 10px;background:var(--sig);color:#fff;cursor:pointer;margin:0 6px 4px 0}
+button.g{background:#fff;color:var(--ink)}button.d{background:var(--bad)}input[type=number]{width:70px;font:inherit;padding:4px;border:2px solid var(--ink);border-radius:6px}
+#log{position:fixed;bottom:0;left:0;right:0;background:#111;color:#cde;font:12px ui-monospace,monospace;padding:6px 14px;max-height:120px;overflow:auto;border-top:2px solid var(--sig)}
+body{padding-bottom:130px}code{background:#eee;padding:1px 5px;border-radius:4px;font-size:12px}.cmd{display:flex;gap:6px;align-items:center;margin:4px 0}.cmd code{flex:1;overflow:auto;white-space:nowrap}
+</style></head><body>
+<header><b>Sentinel stress panel</b> <span style="opacity:.7">v__VERSION__</span>
+<div id="bar">loading…</div><div class="chips" id="chips"></div></header>
+<main>
+<div class="warn"><b>Made to be broken.</b> Every button here can hurt this app. Do not give it a public address you do not control. Click, then watch Sentinel: the Activity page, the app's logs, alerts, the autopsy, the version list (for rollback).</div>
+<div id="app"></div>
+<h2>Bad deploys (these are commits, not buttons)</h2>
+<div class="card"><p>Some problems exist only at deploy time. Put one on <code>main</code> to see production protected, or push it as a branch to see a preview. In your clone of this repo:</p>
+<div class="cmd"><code>git checkout -b scenario/x &amp;&amp; ./scenario.sh leaked-secret &amp;&amp; git push -u origin scenario/x</code></div>
+<p>Scenarios: <code>leaked-secret</code> (pre-flight blocks it) · <code>cve-dep</code> (vulnerable dependency warning) · <code>env-drift</code> (missing variable warning) · <code>risky-dockerfile</code> (Dockerfile warnings) · <code>health-fail</code> · <code>crash-at-boot</code> · <code>crash-loop</code> (dies after 8s, every start) · <code>slow-start</code> (100s) · <code>memory-leak</code> · <code>cpu-spin</code> · <code>latency</code> · <code>error-rate</code>. Run <code>./scenario.sh list</code> for what Sentinel should do with each. <code>./scenario.sh healthy</code> puts it right again.</p></div>
+</main><div id="log"></div>
+<script>
+const G=[
+{t:'Memory',c:[
+ {id:'leak-on',n:'Memory leak',d:'Grows 5 MB every second until you stop it.',w:'Memory climbs in the bar above; Sentinel monitoring and the flight recorder; at 512 MB the container is OOM-killed.',b:[['Start','leak-on'],['Stop','leak-off','g']]},
+ {id:'alloc',n:'Grab memory',d:'Allocate a chunk and keep it.',w:'A quick memory step in monitoring.',b:[['+100 MB','alloc?mb=100'],['+250 MB','alloc?mb=250'],['Release all','release','g']]},
+ {id:'oom-kill',n:'Out of memory (kernel kill)',d:'Allocates until the container hits its 512 MB limit and is killed (exit 137).',w:'<b>OOM autopsy</b> with the OOM playbook, a crash alert, Docker "oom" event in Server logs, auto-restart. Then try a rollback.',b:[['OOM KILL NOW','oom-kill','d']]},
+ {id:'oom-heap',n:'Out of memory (JavaScript heap)',d:'Grows the JS heap until V8 aborts ("heap out of memory").',w:'Crash with the heap-OOM log line recognised by the playbook; restart.',b:[['HEAP OOM NOW','oom-heap','d']]}]},
+{t:'CPU and hangs',c:[
+ {id:'cpu-on',n:'CPU burn',d:'Keeps the CPU busy (container limit is 1 CPU).',w:'CPU rises in the bar and in monitoring; the page gets slower; other apps are unaffected.',b:[['Start','cpu-on'],['Stop','cpu-off','g']]},
+ {id:'block',n:'Freeze for a while',d:'Blocks the event loop; then recovers.',w:'Health checks time out for that long, then pass: does Sentinel alert and recover cleanly?',b:[['10 s','block?s=10'],['30 s','block?s=30'],['60 s','block?s=60']]},
+ {id:'hang',n:'Hang forever',d:'The process stays alive but never answers again.',w:'Health fails, nothing restarts it by itself (it has not exited). A good test for monitoring and rollback.',b:[['HANG FOREVER','hang','d']]}]},
+{t:'Crashes',c:[
+ {id:'crash',n:'Crash (exit 1)',d:'Exits immediately.',w:'Crash alert, autopsy, auto-restart by Docker. Click it again and again to see crash-loop handling and quarantine.',b:[['CRASH NOW','crash','d']]},
+ {id:'sigkill',n:'Killed (SIGKILL, exit 137)',d:'Kills itself the way the OOM killer does.',w:'Exit 137 treated like an OOM in the autopsy.',b:[['SIGKILL','sigkill','d']]},
+ {id:'uncaught',n:'Uncaught exception',d:'Throws with nobody to catch it.',w:'Stack trace in the logs and the autopsy.',b:[['Throw','uncaught','d'],['Promise rejection','rejection','d']]},
+ {id:'term',n:'Ignore stop signal',d:'Ignores SIGTERM, so stopping needs a forced kill after ~10 s.',w:'A deploy or rollback that has to replace this container is slow; does it still complete?',b:[['Ignore SIGTERM','term-on'],['Handle it','term-off','g']]},
+ {id:'close-port',n:'Close the port',d:'Stops listening but keeps running.',w:'Connection refused (not a 500). Health fails; the process looks alive.',b:[['Close port','close-port','d']]}]},
+{t:'Health and traffic',c:[
+ {id:'health',n:'Health check',d:'What /health answers.',w:'A failing health check marks the app unhealthy; during a deploy it fails verification and production keeps the old version.',b:[['OK','health-ok','g'],['Fail (500)','health-fail'],['Flap (5 s)','health-flap'],['Slow (15 s)','health-slow']]},
+ {id:'errors',n:'Error rate',d:'Percent of normal pages that answer 500 (health stays fine).',w:'Plain deploys cannot see this. <b>Canary</b> can: use it with the traffic generator below.',b:[['0%','errors?pct=0','g'],['10%','errors?pct=10'],['30%','errors?pct=30'],['60%','errors?pct=60'],['100%','errors?pct=100','d']]},
+ {id:'latency',n:'Slow responses',d:'Extra delay on every normal page.',w:'Everything is "healthy" but slow: shows up in latency numbers only.',b:[['0','latency?ms=0','g'],['500 ms','latency?ms=500'],['2 s','latency?ms=2000'],['5 s','latency?ms=5000']]},
+ {id:'big',n:'Huge response',d:'A 50 MB download.',w:'Bandwidth and proxy behaviour.',b:[['Open /big','/big','g']]}]},
+{t:'Logs',c:[
+ {id:'flood',n:'Log flood',d:'~3000 lines per second.',w:'Log storage and the live log view cope; the disk of the host does not fill up.',b:[['Start','flood-on'],['Stop','flood-off','g']]},
+ {id:'secrets',n:'Print fake secrets',d:'Writes an AWS-style key, a GitHub-style token, a Bearer token and a password to the log.',w:'<b>Log redaction</b>: the values must appear masked in Sentinel logs, alerts, the autopsy and the API.',b:[['Print secrets','log-secrets']]},
+ {id:'errlog',n:'Error stack traces',d:'20 error lines with stack traces.',w:'Error highlighting in Server logs; error counts.',b:[['Print','log-errors']]}]},
+{t:'Disk and handles',c:[
+ {id:'disk',n:'Fill the disk',d:'Writes up to ~96 MB into /tmp (Sentinel gives apps a 64 MB /tmp).',w:'The write fails with ENOSPC inside the container; the host is untouched.',b:[['Fill /tmp','disk-fill'],['Clear','disk-clear','g']]},
+ {id:'fd',n:'File handle leak',d:'Opens 3000 file handles.',w:'Descriptor count in the bar; errors when the limit is reached.',b:[['Leak','fd-leak'],['Release','fd-release','g']]}]},
+{t:'Back to normal',c:[
+ {id:'reset',n:'Reset everything',d:'Clears health, errors, latency, leaks, CPU burn, log flood, disk and handles. Does NOT undo a crash or a hang (roll back or redeploy for that).',w:'',b:[['RESET','reset','g']]}]}];
+const $=s=>document.querySelector(s),log=m=>{const l=$('#log');l.innerHTML+=`<div>${new Date().toLocaleTimeString()}  ${m}</div>`;l.scrollTop=l.scrollHeight};
+$('#app').innerHTML=G.map(g=>`<h2>${g.t}</h2><div class="grid">${g.c.map(c=>`<div class="card"><h3>${c.n}</h3><p>${c.d}</p>${c.b.map(([l,a,k])=>`<button class="${k||''}" data-a="${a}">${l}</button>`).join('')}${c.w?`<div class="watch"><b>Watch for:</b> ${c.w}</div>`:''}</div>`).join('')}</div>`).join('');
+document.addEventListener('click',async e=>{const b=e.target.closest('button[data-a]');if(!b)return;const a=b.dataset.a;
+ if(a.startsWith('/')){window.open(a,'_blank');return}
+ try{const r=await fetch('/api/do/'+a,{method:'POST'});const d=await r.json();log((r.ok?'✓ ':'✕ ')+d.message)}catch{log('✕ no answer (the app may be down: that is the test)')}});
+async function poll(){try{const s=await(await fetch('/api/state',{signal:AbortSignal.timeout(2500)})).json();
+ $('#bar').innerHTML=`<span>pid <em>${s.pid}</em></span><span>host <em>${s.host}</em></span><span>uptime <em>${s.uptime_s}s</em></span><span>memory <em>${s.rss_mb} MB${s.mem_limit_mb?' / '+s.mem_limit_mb:''}</em></span><span>held <em>${s.held_mb} MB</em></span><span>heap <em>${s.heap_mb}/${s.heap_limit_mb} MB</em></span><span>cpu <em>${s.cpu_pct}%</em></span><span>requests <em>${s.requests}</em></span><span>errors <em>${s.errors}</em></span><span>handles <em>${s.fds}</em></span>`;
+ const f=s.effects,ch=[];if(f.health!=='ok')ch.push('health: '+f.health);if(f.error_rate)ch.push('errors '+f.error_rate+'%');if(f.latency_ms)ch.push('latency '+f.latency_ms+'ms');if(f.leaking)ch.push('leaking');if(f.cpu_burn)ch.push('cpu burn');if(f.log_flood)ch.push('log flood');if(f.ignore_sigterm)ch.push('ignores SIGTERM');if(s.bootMode!=='healthy')ch.push('boot mode: '+s.bootMode);
+ $('#chips').innerHTML=ch.map(c=>`<span class="chip">${c}</span>`).join('')}catch{$('#bar').innerHTML='<span style="color:#ff8080">NOT ANSWERING (down, restarting, frozen or hung) — watch Sentinel</span>'}setTimeout(poll,1000)}
+poll();
+</script></body></html>

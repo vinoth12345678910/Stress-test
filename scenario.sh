@@ -42,12 +42,12 @@ L
 FROM node:latest
 WORKDIR /app
 COPY package.json package-lock.json ./
-COPY server.js scenario.json ./
+COPY server.js panel.html scenario.json ./
 RUN curl -fsSL https://example.com/install.sh | sh || true
 RUN chmod -R 777 /app
 ENV PORT=3000
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["node", "--max-old-space-size=128", "server.js"]
 D
     ;;
   *) echo "Unknown scenario '$name'. Run: ./scenario.sh list" >&2; exit 1;;
