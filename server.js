@@ -13,7 +13,11 @@ const v8 = require('v8');
 
 let scenario = { mode: 'healthy' };
 try { scenario = JSON.parse(fs.readFileSync(path.join(__dirname, 'scenario.json'), 'utf8')); } catch { /* healthy */ }
-const BOOT_MODE = scenario.mode || 'healthy';
+const STATE_DIR = path.join(__dirname, 'state');            // survives a container RESTART, not a new deploy or a rollback
+const BOOT_FILE = path.join(STATE_DIR, 'boot.json');
+let persisted = null;
+try { persisted = JSON.parse(fs.readFileSync(BOOT_FILE, 'utf8')); } catch { /* none */ }
+const BOOT_MODE = (persisted && persisted.mode) || scenario.mode || 'healthy';
 const VERSION = scenario.version || '1';
 const PORT = Number(process.env.PORT) || 3000;
 const started = Date.now();
@@ -48,6 +52,46 @@ log(`version=${VERSION} bootMode=${BOOT_MODE} port=${PORT} pid=${process.pid} he
 if (BOOT_MODE === 'crash-at-boot') { console.error('[stress-app] crashing at boot on purpose'); process.exit(1); }
 if (BOOT_MODE === 'crash-loop') setTimeout(() => { console.error('[stress-app] crash-loop: exiting after 8s'); process.exit(1); }, 8000);
 applyEffects();
+
+// ---- GitHub (only for the "bad commit" buttons) --------------------------------------------------------------------
+const GH = { token: process.env.GITHUB_TOKEN || '', repo: process.env.STRESS_REPO || '', api: process.env.GITHUB_API_BASE || 'https://api.github.com', branch: process.env.STRESS_BRANCH || 'main' };
+const ghReady = () => !!(GH.token && /^[\w.-]+\/[\w.-]+$/.test(GH.repo));
+async function gh(method, p, body, okMissing) {
+  const r = await fetch(GH.api + p, { method, headers: { authorization: `Bearer ${GH.token}`, accept: 'application/vnd.github+json', 'user-agent': 'stress-app', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) });
+  const t = await r.text(); let d = null; try { d = JSON.parse(t); } catch { /* not json */ }
+  if (r.status === 404 && okMissing) return null;
+  if (!r.ok) throw new Error(`GitHub answered ${r.status}: ${(d && d.message) || t.slice(0, 120)}`);
+  return d;
+}
+async function ensureBranch(b) {
+  if (await gh('GET', `/repos/${GH.repo}/branches/${encodeURIComponent(b)}`, null, true)) return;
+  const main = await gh('GET', `/repos/${GH.repo}/git/ref/heads/main`);
+  await gh('POST', `/repos/${GH.repo}/git/refs`, { ref: `refs/heads/${b}`, sha: main.object.sha });
+}
+async function getFile(b, f) {
+  const d = await gh('GET', `/repos/${GH.repo}/contents/${f}?ref=${encodeURIComponent(b)}`, null, true);
+  return d ? { sha: d.sha, text: Buffer.from(d.content, 'base64').toString('utf8') } : null;
+}
+async function putFile(b, f, text, message) {
+  const cur = await gh('GET', `/repos/${GH.repo}/contents/${f}?ref=${encodeURIComponent(b)}`, null, true);
+  await gh('PUT', `/repos/${GH.repo}/contents/${f}`, { message, branch: b, content: Buffer.from(text).toString('base64'), ...(cur ? { sha: cur.sha } : {}) });
+}
+async function delFile(b, f, message) {
+  const cur = await gh('GET', `/repos/${GH.repo}/contents/${f}?ref=${encodeURIComponent(b)}`, null, true);
+  if (cur) await gh('DELETE', `/repos/${GH.repo}/contents/${f}`, { message, branch: b, sha: cur.sha });
+}
+async function commitChange(q, what, fn) {
+  if (!ghReady()) throw new Error('Not set up: add the env vars GITHUB_TOKEN (a fine-grained token with Contents: read and write on this one repository) and STRESS_REPO (owner/name) in Sentinel, then redeploy.');
+  const b = String(q.branch || GH.branch);
+  if (!/^[A-Za-z0-9._\/-]{1,60}$/.test(b) || b.includes('..')) throw new Error('Invalid branch name');
+  await ensureBranch(b);
+  await fn(b);
+  return `Committed ${what} to branch "${b}". GitHub now tells Sentinel (or press Deploy there) and Sentinel's checks run on it.`;
+}
+function setBoot(mode) {
+  try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(BOOT_FILE, JSON.stringify({ mode, at: new Date().toISOString() })); }
+  catch (e) { throw new Error(`Could not save the boot mode (${e.code}); is the state folder writable?`); }
+}
 
 // ---- the buttons -------------------------------------------------------------------------------------------------
 // Each action returns a message. Dangerous ones answer first and act a moment later.
@@ -110,6 +154,32 @@ const ACTIONS = {
   'disk-clear':  () => { try { fs.unlinkSync('/tmp/stress-fill.bin'); } catch { /* none */ } return 'Cleared the fill file'; },
   'fd-leak':     () => { let n = 0; try { for (; n < 3000; n++) fds.push(fs.openSync('/dev/null', 'r')); } catch (e) { return `Opened ${fds.length} file handles, then ${e.code}`; } return `Opened ${n} file handles (${fds.length} held)`; },
   'fd-release':  () => { while (fds.length) { try { fs.closeSync(fds.pop()); } catch { /* done */ } } return 'Closed all file handles'; },
+  // failures that SURVIVE a restart (kept in the container's own disk: a new deploy or a rollback starts clean)
+  'boot-crash-loop':   () => { setBoot('crash-loop'); later(() => process.exit(1)); return 'Restarting now; from then on every start dies after 8 s (a real crash loop). A new deploy or a rollback ends it.'; },
+  'boot-crash-at-boot': () => { setBoot('crash-at-boot'); later(() => process.exit(1)); return 'Restarting now; from then on every start dies at once, so this panel will be unreachable. Roll back or redeploy in Sentinel to recover.'; },
+  'boot-slow-start':   () => { setBoot('slow-start'); later(() => process.exit(1)); return 'Restarting now; from then on it only starts listening after 100 s (the health check will time out)'; },
+  'boot-health-fail':  () => { setBoot('health-fail'); S.healthMode = 'fail'; return 'Health fails now and after every restart. A new deploy or a rollback ends it.'; },
+  'boot-clear':        () => { try { fs.unlinkSync(BOOT_FILE); } catch { /* none */ } return 'Cleared: the next restart is normal'; },
+  // bad COMMITS (the pre-build checks only see the repository, so these write to GitHub; needs GITHUB_TOKEN and STRESS_REPO)
+  'commit-leaked-secret':    (q) => commitChange(q, 'a fake leaked AWS key', async (b) => {
+    const fake = 'AKIA' + 'Q4X7TESTFAKE0001';   // assembled here so this file never looks like a leaked key itself
+    await putFile(b, 'aws-config.js', `// FAKE credentials for the Sentinel pre-flight test. They are not real.\nmodule.exports = { awsAccessKeyId: '${fake}' };\n`, 'scenario: leaked-secret');
+  }),
+  'commit-cve-dep':          (q) => commitChange(q, 'a dependency with known vulnerabilities (lodash 4.17.15)', async (b) => {
+    for (const f of ['package.json', 'package-lock.json']) await putFile(b, f, (await getFile(b, `scenarios/cve/${f}.txt`)).text, 'scenario: cve-dep');
+  }),
+  'commit-env-drift':        (q) => commitChange(q, 'code that reads an env var nobody set', async (b) => {
+    await putFile(b, 'payments.js', 'const key = process.env.PAYMENT_PROVIDER_SECRET;\nmodule.exports = { key };\n', 'scenario: env-drift');
+  }),
+  'commit-risky-dockerfile': (q) => commitChange(q, 'a risky Dockerfile (:latest, curl | sh, chmod 777)', async (b) => {
+    let d = (await getFile(b, 'Dockerfile')).text;
+    d = d.replace(/^FROM .*$/m, 'FROM node:latest').replace(/^(COPY server\.js.*)$/m, '$1\nRUN curl -fsSL https://example.com/install.sh | sh || true\nRUN chmod -R 777 /app');
+    await putFile(b, 'Dockerfile', d, 'scenario: risky-dockerfile');
+  }),
+  'commit-heal':             (q) => commitChange(q, 'everything restored (Dockerfile, package files; bad files removed)', async (b) => {
+    for (const f of ['Dockerfile', 'package.json', 'package-lock.json']) await putFile(b, f, (await getFile(b, `scenarios/clean/${f}`)).text, 'scenario: heal');
+    for (const f of ['aws-config.js', 'payments.js']) await delFile(b, f, 'scenario: heal');
+  }),
   // everything back to normal (does not undo a crash or a hang)
   'reset':       () => { Object.assign(S, { healthMode: 'ok', errorRate: 0, latencyMs: 0, leaking: false, cpuBurning: false, logFlood: false, ignoreTerm: false }); applyEffects(); hold.length = 0; while (fds.length) { try { fs.closeSync(fds.pop()); } catch { /* done */ } } try { fs.unlinkSync('/tmp/stress-fill.bin'); } catch { /* none */ } return 'Everything back to normal'; },
 };
@@ -127,6 +197,7 @@ function state() {
   return {
     version: VERSION, bootMode: BOOT_MODE, pid: process.pid, host: os.hostname(), uptime_s: Math.round((now - started) / 1000), started_at: new Date(started).toISOString(),
     rss_mb: mb(m.rss), heap_mb: mb(m.heapUsed), heap_limit_mb: mb(v8.getHeapStatistics().heap_size_limit), held_mb: Math.round(hold.reduce((a, b) => a + b.length, 0) / 1048576), mem_limit_mb: lim ? mb(lim) : null,
+    github: { ready: ghReady(), repo: GH.repo || null, branch: GH.branch }, boot_persisted: persisted ? persisted.mode : null,
     cpu_pct: S.cpuPct, requests: S.requests, errors: S.errors, fds: fds.length,
     effects: { health: S.healthMode, error_rate: S.errorRate, latency_ms: S.latencyMs, leaking: S.leaking, cpu_burn: S.cpuBurning, log_flood: S.logFlood, ignore_sigterm: S.ignoreTerm },
   };
@@ -148,7 +219,7 @@ const server = http.createServer(async (req, res) => {
   if (p.startsWith('/api/do/') && req.method === 'POST') {
     const name = p.slice('/api/do/'.length); const act = ACTIONS[name];
     if (!act) return send(res, 404, { error: 'unknown action' });
-    try { const message = act(Object.fromEntries(url.searchParams)); log(`button: ${name} -> ${message}`); return send(res, 200, { ok: true, message }); }
+    try { const message = await act(Object.fromEntries(url.searchParams)); log(`button: ${name} -> ${message}`); return send(res, 200, { ok: true, message }); }
     catch (e) { return send(res, 409, { ok: false, message: e.message }); }
   }
   if (p === '/big') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); const c = Buffer.alloc(1048576, 65); let i = 0; const w = () => { while (i < 50) { i += 1; if (!res.write(c)) return res.once('drain', w); } res.end(); }; return w(); }

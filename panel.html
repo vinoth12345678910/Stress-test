@@ -21,10 +21,6 @@ body{padding-bottom:130px}code{background:#eee;padding:1px 5px;border-radius:4px
 <main>
 <div class="warn"><b>Made to be broken.</b> Every button here can hurt this app. Do not give it a public address you do not control. Click, then watch Sentinel: the Activity page, the app's logs, alerts, the autopsy, the version list (for rollback).</div>
 <div id="app"></div>
-<h2>Bad deploys (these are commits, not buttons)</h2>
-<div class="card"><p>Some problems exist only at deploy time. Put one on <code>main</code> to see production protected, or push it as a branch to see a preview. In your clone of this repo:</p>
-<div class="cmd"><code>git checkout -b scenario/x &amp;&amp; ./scenario.sh leaked-secret &amp;&amp; git push -u origin scenario/x</code></div>
-<p>Scenarios: <code>leaked-secret</code> (pre-flight blocks it) · <code>cve-dep</code> (vulnerable dependency warning) · <code>env-drift</code> (missing variable warning) · <code>risky-dockerfile</code> (Dockerfile warnings) · <code>health-fail</code> · <code>crash-at-boot</code> · <code>crash-loop</code> (dies after 8s, every start) · <code>slow-start</code> (100s) · <code>memory-leak</code> · <code>cpu-spin</code> · <code>latency</code> · <code>error-rate</code>. Run <code>./scenario.sh list</code> for what Sentinel should do with each. <code>./scenario.sh healthy</code> puts it right again.</p></div>
 </main><div id="log"></div>
 <script>
 const G=[
@@ -55,16 +51,29 @@ const G=[
 {t:'Disk and handles',c:[
  {id:'disk',n:'Fill the disk',d:'Writes up to ~96 MB into /tmp (Sentinel gives apps a 64 MB /tmp).',w:'The write fails with ENOSPC inside the container; the host is untouched.',b:[['Fill /tmp','disk-fill'],['Clear','disk-clear','g']]},
  {id:'fd',n:'File handle leak',d:'Opens 3000 file handles.',w:'Descriptor count in the bar; errors when the limit is reached.',b:[['Leak','fd-leak'],['Release','fd-release','g']]}]},
+{t:'Failures that survive a restart',c:[
+ {id:'boot-loop',n:'Crash loop',d:'Restarts, then dies 8 seconds after EVERY start.',w:'Restart count climbing, crash-loop alert, quarantine. A new deploy or a rollback gives a fresh container and ends it.',b:[['Start crash loop','boot-crash-loop','d']]},
+ {id:'boot-dead',n:'Dies at boot',d:'Every start exits at once. This panel will not come back.',w:'The container restarts over and over; production is down until you roll back or redeploy in Sentinel.',b:[['Die at every start','boot-crash-at-boot','d']]},
+ {id:'boot-slow',n:'Slow start',d:'After the next restart it listens only after 100 s.',w:'Health timeouts, then rollback if it was a deploy.',b:[['Slow start','boot-slow-start','d']]},
+ {id:'boot-health',n:'Health fails for good',d:'/health answers 500 now and after every restart.',w:'Unhealthy until rolled back or redeployed.',b:[['Fail health permanently','boot-health-fail','d'],['Clear all of these','boot-clear','g']]}]},
+{t:'Bad commits (deploy-time checks)',note:true,c:[
+ {id:'commit-secret',n:'Leak a secret',d:'Commits a FAKE AWS-style key.',w:'The pre-flight guard BLOCKS the deploy before any build, and never prints the value.',b:[['Commit it','commit-leaked-secret','d']]},
+ {id:'commit-cve',n:'Vulnerable dependency',d:'Commits lodash 4.17.15 (known CVEs).',w:'Deploys with a dependency CVE warning.',b:[['Commit it','commit-cve-dep']]},
+ {id:'commit-env',n:'Missing env var',d:'Commits code that reads PAYMENT_PROVIDER_SECRET.',w:'An env-drift warning naming the variable (name only).',b:[['Commit it','commit-env-drift']]},
+ {id:'commit-docker',n:'Risky Dockerfile',d:':latest image, curl | sh, chmod 777.',w:'Dockerfile warnings; the deploy still goes through.',b:[['Commit it','commit-risky-dockerfile']]},
+ {id:'commit-heal',n:'Fix all of it',d:'Restores the Dockerfile and package files and removes the bad files.',w:'The next deploy is clean again.',b:[['Commit the fix','commit-heal','g']]}]},
 {t:'Back to normal',c:[
  {id:'reset',n:'Reset everything',d:'Clears health, errors, latency, leaks, CPU burn, log flood, disk and handles. Does NOT undo a crash or a hang (roll back or redeploy for that).',w:'',b:[['RESET','reset','g']]}]}];
 const $=s=>document.querySelector(s),log=m=>{const l=$('#log');l.innerHTML+=`<div>${new Date().toLocaleTimeString()}  ${m}</div>`;l.scrollTop=l.scrollHeight};
-$('#app').innerHTML=G.map(g=>`<h2>${g.t}</h2><div class="grid">${g.c.map(c=>`<div class="card"><h3>${c.n}</h3><p>${c.d}</p>${c.b.map(([l,a,k])=>`<button class="${k||''}" data-a="${a}">${l}</button>`).join('')}${c.w?`<div class="watch"><b>Watch for:</b> ${c.w}</div>`:''}</div>`).join('')}</div>`).join('');
+$('#app').innerHTML=G.map(g=>`<h2>${g.t}</h2>${g.note?'<div class="warn" id="ghnote">These write a commit to GitHub, then Sentinel reacts as it would to any push. Branch: <input id="branch" value="main" style="width:160px;font:inherit"> (a new branch is created from main if it does not exist; use one to get a PREVIEW instead of touching production). <span id="ghstate"></span></div>':""}<div class="grid">${g.c.map(c=>`<div class="card"><h3>${c.n}</h3><p>${c.d}</p>${c.b.map(([l,a,k])=>`<button class="${k||''}" data-a="${a}">${l}</button>`).join('')}${c.w?`<div class="watch"><b>Watch for:</b> ${c.w}</div>`:''}</div>`).join('')}</div>`).join('');
 document.addEventListener('click',async e=>{const b=e.target.closest('button[data-a]');if(!b)return;const a=b.dataset.a;
  if(a.startsWith('/')){window.open(a,'_blank');return}
- try{const r=await fetch('/api/do/'+a,{method:'POST'});const d=await r.json();log((r.ok?'✓ ':'✕ ')+d.message)}catch{log('✕ no answer (the app may be down: that is the test)')}});
+ const br=a.startsWith('commit-')&&$('#branch')?(a.includes('?')?'&':'?')+'branch='+encodeURIComponent($('#branch').value):'';
+ try{const r=await fetch('/api/do/'+a+br,{method:'POST'});const d=await r.json();log((r.ok?'✓ ':'✕ ')+d.message)}catch{log('✕ no answer (the app may be down: that is the test)')}});
 async function poll(){try{const s=await(await fetch('/api/state',{signal:AbortSignal.timeout(2500)})).json();
  $('#bar').innerHTML=`<span>pid <em>${s.pid}</em></span><span>host <em>${s.host}</em></span><span>uptime <em>${s.uptime_s}s</em></span><span>memory <em>${s.rss_mb} MB${s.mem_limit_mb?' / '+s.mem_limit_mb:''}</em></span><span>held <em>${s.held_mb} MB</em></span><span>heap <em>${s.heap_mb}/${s.heap_limit_mb} MB</em></span><span>cpu <em>${s.cpu_pct}%</em></span><span>requests <em>${s.requests}</em></span><span>errors <em>${s.errors}</em></span><span>handles <em>${s.fds}</em></span>`;
- const f=s.effects,ch=[];if(f.health!=='ok')ch.push('health: '+f.health);if(f.error_rate)ch.push('errors '+f.error_rate+'%');if(f.latency_ms)ch.push('latency '+f.latency_ms+'ms');if(f.leaking)ch.push('leaking');if(f.cpu_burn)ch.push('cpu burn');if(f.log_flood)ch.push('log flood');if(f.ignore_sigterm)ch.push('ignores SIGTERM');if(s.bootMode!=='healthy')ch.push('boot mode: '+s.bootMode);
+ const f=s.effects,ch=[];if(f.health!=='ok')ch.push('health: '+f.health);if(f.error_rate)ch.push('errors '+f.error_rate+'%');if(f.latency_ms)ch.push('latency '+f.latency_ms+'ms');if(f.leaking)ch.push('leaking');if(f.cpu_burn)ch.push('cpu burn');if(f.log_flood)ch.push('log flood');if(f.ignore_sigterm)ch.push('ignores SIGTERM');if(s.bootMode!=='healthy')ch.push('boot mode: '+s.bootMode);if(s.boot_persisted)ch.push('persisted: '+s.boot_persisted);
+ if($('#ghstate'))$('#ghstate').innerHTML=s.github.ready?'<b style="color:#0a7d33">GitHub ready: '+s.github.repo+'</b>':'<b style="color:#b00020">Not set up:</b> add env vars GITHUB_TOKEN (fine-grained, Contents read+write on the repo) and STRESS_REPO=owner/name in Sentinel, then redeploy.';
  $('#chips').innerHTML=ch.map(c=>`<span class="chip">${c}</span>`).join('')}catch{$('#bar').innerHTML='<span style="color:#ff8080">NOT ANSWERING (down, restarting, frozen or hung) — watch Sentinel</span>'}setTimeout(poll,1000)}
 poll();
 </script></body></html>

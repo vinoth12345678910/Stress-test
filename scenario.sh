@@ -32,7 +32,7 @@ L
     fake="AKIA""Q4X7TESTFAKE0001"
     printf "// FAKE credentials for the Sentinel pre-flight test. They are not real.\nmodule.exports = { awsAccessKeyId: '%s' };\n" "$fake" > aws-config.js;;
   cve-dep)
-    setmode healthy; cp scenarios/cve/package.json package.json; cp scenarios/cve/package-lock.json package-lock.json;;
+    setmode healthy; cp scenarios/cve/package.json.txt package.json; cp scenarios/cve/package-lock.json.txt package-lock.json;;
   env-drift)
     setmode healthy
     printf "// reads a variable that is not set anywhere\nconst key = process.env.PAYMENT_PROVIDER_SECRET;\nmodule.exports = { key };\n" > payments.js;;
