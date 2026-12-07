@@ -28,7 +28,9 @@ L
   healthy|health-fail|crash-at-boot|crash-loop|slow-start|memory-leak|cpu-spin|latency|error-rate) setmode "$name";;
   leaked-secret)
     setmode healthy
-    printf "// FAKE credentials for the Sentinel pre-flight test. They are not real.\nmodule.exports = { awsAccessKeyId: 'AKIAQ4X7TESTFAKE0001' };\n" > aws-config.js;;
+    # built from pieces so this script itself never contains a key-shaped string (it would block every deploy of main)
+    fake="AKIA""Q4X7TESTFAKE0001"
+    printf "// FAKE credentials for the Sentinel pre-flight test. They are not real.\nmodule.exports = { awsAccessKeyId: '%s' };\n" "$fake" > aws-config.js;;
   cve-dep)
     setmode healthy; cp scenarios/cve/package.json package.json; cp scenarios/cve/package-lock.json package-lock.json;;
   env-drift)
