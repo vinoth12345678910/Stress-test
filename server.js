@@ -52,6 +52,7 @@ log(`version=${VERSION} bootMode=${BOOT_MODE} port=${PORT} pid=${process.pid} he
 if (BOOT_MODE === 'crash-at-boot') { console.error('[stress-app] crashing at boot on purpose'); process.exit(1); }
 if (BOOT_MODE === 'crash-loop') setTimeout(() => { console.error('[stress-app] crash-loop: exiting after 8s'); process.exit(1); }, 8000);
 applyEffects();
+setInterval(() => {}, 1 << 30);   // keeps the process alive even when the listener is closed (close-port) so it does not just exit
 
 // ---- GitHub (only for the "bad commit" buttons) --------------------------------------------------------------------
 const GH = { token: process.env.GITHUB_TOKEN || '', repo: process.env.STRESS_REPO || '', api: process.env.GITHUB_API_BASE || 'https://api.github.com', branch: process.env.STRESS_BRANCH || 'main' };
