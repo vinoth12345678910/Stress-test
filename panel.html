@@ -25,7 +25,7 @@ body{padding-bottom:130px}code{background:#eee;padding:1px 5px;border-radius:4px
 <script>
 const G=[
 {t:'Memory',c:[
- {id:'leak-on',n:'Memory leak',d:'Grows 5 MB every second until you stop it.',w:'Memory climbs in the bar above; Sentinel monitoring and the flight recorder; at 512 MB the container is OOM-killed.',b:[['Start','leak-on'],['Stop','leak-off','g']]},
+ {id:'leak-on',n:'Memory leak',d:'Grows 5 MB every second until you stop it.',w:'Memory climbs in the bar above (it keeps growing until you stop it; at 512 MB the container is OOM-killed). After Stop + Release the app frees it, but the container figure can stay high for a while.',b:[['Start','leak-on'],['Stop','leak-off','g']]},
  {id:'alloc',n:'Grab memory',d:'Allocate a chunk and keep it.',w:'A quick memory step in monitoring.',b:[['+100 MB','alloc?mb=100'],['+250 MB','alloc?mb=250'],['Release all','release','g']]},
  {id:'oom-kill',n:'Out of memory (kernel kill)',d:'Allocates until the container hits its 512 MB limit and is killed (exit 137).',w:'<b>OOM autopsy</b> with the OOM playbook, a crash alert, Docker "oom" event in Server logs, auto-restart. Then try a rollback.',b:[['OOM KILL NOW','oom-kill','d']]},
  {id:'oom-heap',n:'Out of memory (JavaScript heap)',d:'Grows the JS heap until V8 aborts ("heap out of memory").',w:'Crash with the heap-OOM log line recognised by the playbook; restart.',b:[['HEAP OOM NOW','oom-heap','d']]}]},
@@ -37,7 +37,7 @@ const G=[
  {id:'crash',n:'Crash (exit 1)',d:'Exits immediately.',w:'Crash alert, autopsy, auto-restart by Docker. Click it again and again to see crash-loop handling and quarantine.',b:[['CRASH NOW','crash','d']]},
  {id:'sigkill',n:'Killed (SIGKILL, exit 137)',d:'Kills itself the way the OOM killer does.',w:'Exit 137 treated like an OOM in the autopsy.',b:[['SIGKILL','sigkill','d']]},
  {id:'uncaught',n:'Uncaught exception',d:'Throws with nobody to catch it.',w:'Stack trace in the logs and the autopsy.',b:[['Throw','uncaught','d'],['Promise rejection','rejection','d']]},
- {id:'term',n:'Ignore stop signal',d:'Ignores SIGTERM, so stopping needs a forced kill after ~10 s.',w:'A deploy or rollback that has to replace this container is slow; does it still complete?',b:[['Ignore SIGTERM','term-on'],['Handle it','term-off','g']]},
+ {id:'term',n:'Ignore stop signal',d:'Ignores the polite stop signal (SIGTERM), so Docker has to force-kill it after its grace period (up to 10 s).',w:'A deploy or rollback that has to replace this container may take longer; does it still complete?',b:[['Ignore SIGTERM','term-on'],['Handle it','term-off','g']]},
  {id:'close-port',n:'Close the port',d:'Stops listening but keeps running.',w:'Connection refused (not a 500). Health fails; the process looks alive.',b:[['Close port','close-port','d']]}]},
 {t:'Health and traffic',c:[
  {id:'health',n:'Health check',d:'What /health answers.',w:'A failing health check marks the app unhealthy; during a deploy it fails verification and production keeps the old version.',b:[['OK','health-ok','g'],['Fail (500)','health-fail'],['Flap (5 s)','health-flap'],['Slow (15 s)','health-slow']]},
