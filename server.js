@@ -122,7 +122,8 @@ const ACTIONS = {
   'hang':      () => { later(() => { log('hanging forever'); for (;;) { /* never returns */ } }); return 'Hung for good: the process is alive but never answers again (needs a restart or rollback)'; },
   // process
   'crash':     () => { later(() => process.exit(1)); return 'Exiting with code 1'; },
-  'sigkill':   () => { later(() => process.kill(process.pid, 'SIGKILL')); return 'Killing itself with SIGKILL (exit 137, like an OOM kill)'; },
+  // (a container's PID 1 cannot be SIGKILLed from inside, so "abort" is the hard-crash button: exit 134/139, no handlers run)
+  'abort':     () => { later(() => process.abort()); return 'Aborting hard (process.abort: core-dump style exit 134 or 139, no cleanup)'; },
   'uncaught':  () => { later(() => { throw new Error('stress-app: uncaught exception on purpose'); }); return 'Throwing an uncaught exception'; },
   'rejection': () => { later(() => { Promise.reject(new Error('stress-app: unhandled rejection on purpose')); }); return 'Unhandled promise rejection (crashes Node 15+)'; },
   'term-on':   () => { S.ignoreTerm = true; return 'Now ignores SIGTERM: stopping or replacing this container waits ~10s for the forced kill'; },

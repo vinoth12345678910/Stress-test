@@ -35,7 +35,7 @@ const G=[
  {id:'hang',n:'Hang forever',d:'The process stays alive but never answers again.',w:'Health fails, nothing restarts it by itself (it has not exited). A good test for monitoring and rollback.',b:[['HANG FOREVER','hang','d']]}]},
 {t:'Crashes',c:[
  {id:'crash',n:'Crash (exit 1)',d:'Exits immediately.',w:'Crash alert, autopsy, auto-restart by Docker. Click it again and again to see crash-loop handling and quarantine.',b:[['CRASH NOW','crash','d']]},
- {id:'sigkill',n:'Killed (SIGKILL, exit 137)',d:'Kills itself the way the OOM killer does.',w:'Exit 137 treated like an OOM in the autopsy.',b:[['SIGKILL','sigkill','d']]},
+ {id:'abort',n:'Hard abort',d:'process.abort(): dies at once with no cleanup (exit 134 or 139).',w:'A crash alert and autopsy with that exit code; auto-restart.',b:[['ABORT','abort','d']]},
  {id:'uncaught',n:'Uncaught exception',d:'Throws with nobody to catch it.',w:'Stack trace in the logs and the autopsy.',b:[['Throw','uncaught','d'],['Promise rejection','rejection','d']]},
  {id:'term',n:'Ignore stop signal',d:'Ignores the polite stop signal (SIGTERM), so Docker has to force-kill it after its grace period (up to 10 s).',w:'A deploy or rollback that has to replace this container may take longer; does it still complete?',b:[['Ignore SIGTERM','term-on'],['Handle it','term-off','g']]},
  {id:'close-port',n:'Close the port',d:'Stops listening but keeps running.',w:'Connection refused (not a 500). Health fails; the process looks alive.',b:[['Close port','close-port','d']]}]},
