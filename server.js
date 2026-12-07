@@ -126,7 +126,7 @@ const ACTIONS = {
   'rejection': () => { later(() => { Promise.reject(new Error('stress-app: unhandled rejection on purpose')); }); return 'Unhandled promise rejection (crashes Node 15+)'; },
   'term-on':   () => { S.ignoreTerm = true; return 'Now ignores SIGTERM: stopping or replacing this container waits ~10s for the forced kill'; },
   'term-off':  () => { S.ignoreTerm = false; return 'Handles SIGTERM again'; },
-  'close-port': () => { later(() => { server.close(); log('listener closed'); }); return 'Stopped listening: the port refuses connections but the process stays alive'; },
+  'close-port': () => { later(() => { server.close(); if (server.closeAllConnections) server.closeAllConnections(); log('listener closed'); }); return 'Stopped listening: the port refuses connections but the process stays alive'; },
   // health and traffic
   'health-ok':   () => { S.healthMode = 'ok'; return 'Health: OK'; },
   'health-fail': () => { S.healthMode = 'fail'; return 'Health: answers 500'; },
